@@ -46,8 +46,8 @@ int g_open_read_only_file_limit = -1;
 // Up to 1000 mmap regions for 64-bit binaries; none for 32-bit.
 constexpr const int kDefaultMmapLimit = (sizeof(void*) >= 8) ? 1000 : 0;
 
-// Can be set using EnvPosixTestHelper::SetReadOnlyMMapLimit().
-int g_mmap_limit = kDefaultMmapLimit;
+// Can be set using EnvPosixTestHelper::SetReadOnlyMMapLimit() and MaxMmaps().
+int g_mmap_limit = -1;
 
 // Common flags defined for all posix open operations
 #if HAVE_O_CLOEXEC
@@ -160,6 +160,15 @@ class PosixRandomAccessFile final : public RandomAccessFile {
     if (!has_permanent_fd_) {
       assert(fd_ == -1);
       ::close(fd);  // The file will be opened on every read.
+    } else {
+#if defined(__linux__)
+      // Most table reads are point lookups, for which kernel readahead wastes
+      // I/O and page cache. Unlike MADV_RANDOM, POSIX_FADV_RANDOM preserves
+      // MGLRU page-cache recency on Linux 6.3+. Table iterators call Prefetch()
+      // when scanning sequentially, and compactions read through a dedicated
+      // SequentialFile without FMODE_RANDOM.
+      static_cast<void>(::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM));
+#endif
     }
   }
 
@@ -179,6 +188,9 @@ class PosixRandomAccessFile final : public RandomAccessFile {
       if (fd < 0) {
         return PosixError(filename_, errno);
       }
+#if defined(__linux__)
+      static_cast<void>(::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM));
+#endif
     }
 
     assert(fd != -1);
@@ -224,6 +236,8 @@ class PosixRandomAccessFile final : public RandomAccessFile {
       ::close(fd);
     }
   }
+
+  bool AdvisesRandomAccess() const override { return true; }
 #endif
 
   virtual std::string GetName() const override { return filename_; }
@@ -254,7 +268,18 @@ class PosixMmapReadableFile final : public RandomAccessFile {
       : mmap_base_(mmap_base),
         length_(length),
         mmap_limiter_(mmap_limiter),
-        filename_(std::move(filename)) {}
+        filename_(std::move(filename)) {
+#if defined(__APPLE__)
+    // Most table reads are point lookups, for which kernel readahead on page
+    // faults wastes I/O and page cache. Table iterators call Prefetch() when
+    // scanning sequentially, and compactions read through a SequentialFile.
+    // RocksDB similarly advises random access on open (see
+    // DBOptions::advise_random_on_open).
+    if (length_ > 0) {
+      static_cast<void>(::posix_madvise(mmap_base_, length_, POSIX_MADV_RANDOM));
+    }
+#endif
+  }
 
   ~PosixMmapReadableFile() override {
     ::munmap(static_cast<void*>(mmap_base_), length_);
@@ -287,6 +312,10 @@ class PosixMmapReadableFile final : public RandomAccessFile {
     static_cast<void>(
         ::posix_madvise(mmap_base_ + start, end - start, POSIX_MADV_WILLNEED));
   }
+#endif
+
+#if defined(__APPLE__)
+  bool AdvisesRandomAccess() const override { return true; }
 #endif
 
   virtual std::string GetName() const override { return filename_; }
@@ -808,9 +837,6 @@ class PosixEnv : public Env {
   Limiter fd_limiter_;    // Thread-safe.
 };
 
-// Return the maximum number of concurrent mmaps.
-int MaxMmaps() { return g_mmap_limit; }
-
 // Return the maximum number of read-only files to keep open.
 int MaxOpenFiles() {
   if (g_open_read_only_file_limit >= 0) {
@@ -827,6 +853,27 @@ int MaxOpenFiles() {
     g_open_read_only_file_limit = rlim.rlim_cur / 5;
   }
   return g_open_read_only_file_limit;
+}
+
+// Return the maximum number of concurrent mmaps.
+int MaxMmaps() {
+  if (g_mmap_limit >= 0) {
+    return g_mmap_limit;
+  }
+#if defined(__linux__)
+  // Prefer pread() + POSIX_FADV_RANDOM on Linux when enough permanent FDs
+  // are available: Linux 6.3+ MGLRU ignores PTE accessed bits on
+  // VM_RAND_READ VMAs (vma_has_recency() == false), causing hot table pages
+  // to be evicted by streaming reads. pread() updates page recency via
+  // folio_mark_accessed() while FMODE_RANDOM disables kernel read-around.
+  // Fall back to mmap() if RLIMIT_NOFILE is too tight.
+  if (MaxOpenFiles() >= 500) {
+    g_mmap_limit = 0;
+    return g_mmap_limit;
+  }
+#endif
+  g_mmap_limit = kDefaultMmapLimit;
+  return g_mmap_limit;
 }
 
 }  // namespace

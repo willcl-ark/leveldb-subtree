@@ -225,6 +225,11 @@ TEST(EnvPosixTest, TestMmapPrefetch) {
 
   leveldb::RandomAccessFile* file = nullptr;
   ASSERT_OK(env_->NewRandomAccessFile(test_file, &file));
+#if defined(__APPLE__)
+  ASSERT_TRUE(file->AdvisesRandomAccess());
+#elif defined(__linux__)
+  ASSERT_TRUE(!file->AdvisesRandomAccess());
+#endif
 
   file->Prefetch(0, 4096);
   file->Prefetch(123, 5000);
@@ -261,6 +266,9 @@ TEST(EnvPosixTest, TestRandomAccessFilePrefetch) {
   }
 
   auto check_prefetch = [&](leveldb::RandomAccessFile* f) {
+#if defined(__linux__)
+    ASSERT_TRUE(f->AdvisesRandomAccess());
+#endif
     f->Prefetch(0, 4096);
     f->Prefetch(123, 5000);
     f->Prefetch(123, 0);
