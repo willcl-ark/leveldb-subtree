@@ -211,6 +211,91 @@ TEST(EnvPosixTest, TestOpenOnRead) {
   ASSERT_OK(env_->DeleteFile(test_file));
 }
 
+TEST(EnvPosixTest, TestMmapPrefetch) {
+  std::string test_dir;
+  ASSERT_OK(env_->GetTestDirectory(&test_dir));
+  std::string test_file = test_dir + "/mmap_prefetch.txt";
+
+  constexpr size_t kFileSize = 16 * 1024;
+  std::string data(kFileSize, '\0');
+  for (size_t i = 0; i < kFileSize; i++) {
+    data[i] = static_cast<char>('a' + (i % 26));
+  }
+  ASSERT_OK(WriteStringToFile(env_, data, test_file));
+
+  leveldb::RandomAccessFile* file = nullptr;
+  ASSERT_OK(env_->NewRandomAccessFile(test_file, &file));
+
+  file->Prefetch(0, 4096);
+  file->Prefetch(123, 5000);
+  file->Prefetch(123, 0);
+  file->Prefetch(10000, 100000);
+  file->Prefetch(kFileSize, 4096);
+  file->Prefetch(kFileSize + 100, 4096);
+
+  char scratch[128];
+  Slice read_result;
+  ASSERT_OK(file->Read(123, sizeof(scratch), &read_result, scratch));
+  ASSERT_EQ(data.substr(123, sizeof(scratch)), read_result.ToString());
+
+  delete file;
+  ASSERT_OK(env_->DeleteFile(test_file));
+}
+
+TEST(EnvPosixTest, TestRandomAccessFilePrefetch) {
+  std::string test_dir;
+  ASSERT_OK(env_->GetTestDirectory(&test_dir));
+  std::string test_file = test_dir + "/pread_prefetch.txt";
+
+  constexpr size_t kFileSize = 16 * 1024;
+  std::string data(kFileSize, '\0');
+  for (size_t i = 0; i < kFileSize; i++) {
+    data[i] = static_cast<char>('a' + (i % 26));
+  }
+  ASSERT_OK(WriteStringToFile(env_, data, test_file));
+
+  // Exhaust the mmap limit so subsequent files are PosixRandomAccessFiles.
+  leveldb::RandomAccessFile* mmapped_files[kMMapLimit] = {nullptr};
+  for (int i = 0; i < kMMapLimit; i++) {
+    ASSERT_OK(env_->NewRandomAccessFile(test_file, &mmapped_files[i]));
+  }
+
+  auto check_prefetch = [&](leveldb::RandomAccessFile* f) {
+    f->Prefetch(0, 4096);
+    f->Prefetch(123, 5000);
+    f->Prefetch(123, 0);
+    f->Prefetch(10000, 100000);
+    f->Prefetch(kFileSize, 4096);
+    f->Prefetch(kFileSize + 100, 4096);
+
+    char scratch[128];
+    Slice read_result;
+    ASSERT_OK(f->Read(123, sizeof(scratch), &read_result, scratch));
+    ASSERT_EQ(data.substr(123, sizeof(scratch)), read_result.ToString());
+  };
+
+  // Exhaust the permanent-FD limit as well to cover both permanent and
+  // open-on-read PosixRandomAccessFile instances.
+  leveldb::RandomAccessFile* fd_files[kReadOnlyFileLimit] = {nullptr};
+  for (int i = 0; i < kReadOnlyFileLimit; i++) {
+    ASSERT_OK(env_->NewRandomAccessFile(test_file, &fd_files[i]));
+  }
+  check_prefetch(fd_files[0]);
+
+  leveldb::RandomAccessFile* open_on_read_file = nullptr;
+  ASSERT_OK(env_->NewRandomAccessFile(test_file, &open_on_read_file));
+  check_prefetch(open_on_read_file);
+
+  delete open_on_read_file;
+  for (int i = 0; i < kReadOnlyFileLimit; i++) {
+    delete fd_files[i];
+  }
+  for (int i = 0; i < kMMapLimit; i++) {
+    delete mmapped_files[i];
+  }
+  ASSERT_OK(env_->DeleteFile(test_file));
+}
+
 #if HAVE_O_CLOEXEC
 
 TEST(EnvPosixTest, TestCloseOnExecSequentialFile) {

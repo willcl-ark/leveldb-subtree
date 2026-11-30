@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -197,6 +198,34 @@ class PosixRandomAccessFile final : public RandomAccessFile {
     return status;
   }
 
+#if defined(__linux__)
+  void Prefetch(uint64_t offset, size_t n) const override {
+    if (n == 0 ||
+        offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+      return;
+    }
+    const off_t max_len =
+        std::numeric_limits<off_t>::max() - static_cast<off_t>(offset);
+    const off_t len = static_cast<off_t>(
+        std::min<uint64_t>(n, static_cast<uint64_t>(max_len)));
+    if (len <= 0) {
+      return;
+    }
+    int fd = fd_;
+    if (!has_permanent_fd_) {
+      fd = ::open(filename_.c_str(), O_RDONLY | kOpenBaseFlags);
+      if (fd < 0) {
+        return;
+      }
+    }
+    static_cast<void>(
+        ::posix_fadvise(fd, static_cast<off_t>(offset), len, POSIX_FADV_WILLNEED));
+    if (!has_permanent_fd_) {
+      ::close(fd);
+    }
+  }
+#endif
+
   virtual std::string GetName() const override { return filename_; }
 
  private:
@@ -242,6 +271,23 @@ class PosixMmapReadableFile final : public RandomAccessFile {
     *result = Slice(mmap_base_ + offset, n);
     return Status::OK();
   }
+
+#if defined(__linux__) || defined(__APPLE__)
+  void Prefetch(uint64_t offset, size_t n) const override {
+    if (n == 0 || offset >= length_) {
+      return;
+    }
+    static const size_t page_size = []() -> size_t {
+      const long ps = ::sysconf(_SC_PAGESIZE);
+      return ps > 0 ? static_cast<size_t>(ps) : 4096;
+    }();
+    const size_t off = static_cast<size_t>(offset);
+    const size_t start = off - off % page_size;
+    const size_t end = off + std::min(n, length_ - off);
+    static_cast<void>(
+        ::posix_madvise(mmap_base_ + start, end - start, POSIX_MADV_WILLNEED));
+  }
+#endif
 
   virtual std::string GetName() const override { return filename_; }
 
